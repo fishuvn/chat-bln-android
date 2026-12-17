@@ -172,7 +172,10 @@ jobs:
             code=$((BLD * 1000 + offset))
             [[ $package == "package: name='nhom3.chatbln.android' versionCode='$code' versionName='$VER'"* ]]
             if [ "$RELEASE_ENABLED" = true ]; then
-              digest=$("$tools" verify --print-certs "$file" | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}')
+              certs=$("$tools" verify --print-certs-pem "$file")
+              test "$(grep -c 'BEGIN CERTIFICATE' <<< "$certs")" = 1
+              digest=$(openssl x509 -outform DER <<< "$certs" | sha256sum | cut -d ' ' -f1)
+              echo "$file signer SHA-256 $digest"
               test "$digest" = "${EXPECTED,,}" || { echo "Incorrect APK signing certificate"; exit 1; }
             fi
           done
@@ -181,6 +184,12 @@ jobs:
           (cd dist-apk && sha256sum *.apk > SHA256SUMS.txt)
 
           {
+            if [ "$RELEASE_ENABLED" = true ]; then
+              echo "**Từ v4.0.6, Chat BLN dùng khóa ký mới.** Bản 4.0.4 và 4.0.5 không thể cập nhật trực tiếp. Hãy lưu bản nháp và tin chưa gửi trước khi gỡ bản cũ. Gỡ ứng dụng sẽ xóa dữ liệu cục bộ."
+              echo ""
+              echo "SHA-256 của chứng chỉ ký APK là \`$digest\`."
+              echo ""
+            fi
             cat "$RUNNER_TEMP/RELEASE_NOTES.md"
             echo ""
             echo "### 📦 Gói cài đặt Android (\`v${VER}\` — Base VersionCode \`${BLD}\`)"
