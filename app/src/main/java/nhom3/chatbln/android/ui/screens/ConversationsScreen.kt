@@ -418,6 +418,8 @@ fun ConversationsScreen(
                             val unread = uiState.unreadCounts[conversation.id] ?: 0
                             ConversationRow(
                                 item = conversation,
+                                draft = uiState.editorDraft(conversation.id)?.text,
+                                unsent = uiState.pending.count { it.room == conversation.id },
                                 currentUsername = uiState.currentUser?.username,
                                 unreadCount = unread,
                                 resolvedAvatarUrl = resolveAssetUrl(conversation.avatarUrl),
@@ -438,6 +440,8 @@ fun ConversationsScreen(
 @Composable
 private fun ConversationRow(
     item: ConversationItemResponse,
+    draft: String?,
+    unsent: Int,
     currentUsername: String?,
     unreadCount: Int,
     resolvedAvatarUrl: String?,
@@ -448,6 +452,8 @@ private fun ConversationRow(
         item.lastMessageSenderUsername.equals(currentUsername, ignoreCase = true)
 
     val previewText = when {
+        unsent > 0 -> "Chưa gửi · $unsent tin"
+        !draft.isNullOrBlank() -> "Nháp · $draft"
         item.lastMessage.isNullOrBlank() -> {
             if (item.isGroup) "Nhóm trò chuyện mới" else "Bắt đầu cuộc trò chuyện"
         }

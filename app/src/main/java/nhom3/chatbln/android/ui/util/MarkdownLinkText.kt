@@ -204,7 +204,7 @@ private val FullDateFormatter = DateTimeFormatter.ofPattern("dd/MM/yyyy", Locale
 fun parseBackendDateTime(iso: String?): LocalDateTime? {
     val raw = iso?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     return runCatching { LocalDateTime.parse(raw) }.getOrNull()
-        ?: runCatching { OffsetDateTime.parse(raw).toLocalDateTime() }.getOrNull()
+        ?: runCatching { OffsetDateTime.parse(raw).atZoneSameInstant(java.time.ZoneId.systemDefault()).toLocalDateTime() }.getOrNull()
         ?: runCatching {
             val trimmedFraction = raw.substringBefore('.')
             LocalDateTime.parse(trimmedFraction)

@@ -12,12 +12,17 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import nhom3.chatbln.android.AppContainer
 import nhom3.chatbln.android.data.local.SessionPreferences
 import nhom3.chatbln.android.data.local.UserPresenceMode
 import nhom3.chatbln.android.data.model.CachedUser
+import nhom3.chatbln.android.data.model.ComposerCache
+import nhom3.chatbln.android.data.model.Draft
+import nhom3.chatbln.android.data.model.PendingMessage
 import nhom3.chatbln.android.data.model.ConversationItemResponse
 import nhom3.chatbln.android.data.model.DeleteMessagesResponse
 import nhom3.chatbln.android.data.model.FriendResponse
@@ -27,6 +32,7 @@ import nhom3.chatbln.android.data.model.GroupInvitePreviewResponse
 import nhom3.chatbln.android.data.model.GroupJoinRequestDto
 import nhom3.chatbln.android.data.model.GroupMemberDto
 import nhom3.chatbln.android.data.model.MessageDto
+import nhom3.chatbln.android.data.model.withRealtime
 import nhom3.chatbln.android.data.model.PresenceEvent
 import nhom3.chatbln.android.data.model.SendMessageRequest
 import nhom3.chatbln.android.data.model.UpdateProfileRequest
@@ -44,6 +50,10 @@ enum class UserRelationshipState {
 }
 
 data class MainChatUiState(
+    val composerOwner: String? = null,
+    val drafts: Map<Long, Draft> = emptyMap(),
+    val pending: List<PendingMessage> = emptyList(),
+    val seenThrough: Map<Long, Long> = emptyMap(),
     val currentUser: CachedUser? = null,
     val profile: UserProfileResponse? = null,
     val serverBaseUrl: String = SessionPreferences.DEFAULT_PRODUCTION_BASE_URL,
@@ -73,9 +83,8 @@ data class MainChatUiState(
     val oldestMessageIdByConversation: Map<Long, Long?> = emptyMap(),
     val isMessagesLoading: Boolean = false,
     val isLoadingOlderMessages: Boolean = false,
-    val isSendingMessage: Boolean = false,
     val isDeletingMessages: Boolean = false,
-    val isUploadingAttachment: Boolean = false,
+    val uploads: Map<Long, Draft> = emptyMap(),
     val inChatSearchQuery: String = "",
     val friends: List<FriendResponse> = emptyList(),
     val isFriendsLoading: Boolean = false,
@@ -98,6 +107,8 @@ data class MainChatUiState(
     val isCreatingConversation: Boolean = false,
     val snackbarMessage: String? = null
 ) {
+    fun editorDraft(room: Long): Draft? = drafts[room]?.takeUnless { it === uploads[room] }
+
     val totalUnreadCount: Int
         get() = unreadCounts.values.sum()
 
@@ -120,6 +131,30 @@ class MainChatViewModel(
 
     private var searchDebounceJob: Job? = null
     private var initializedForUsername: String? = null
+    private var saving: Job? = null
+
+    private fun persistComposers() {
+        val state = _uiState.value
+        val owner = state.composerOwner ?: return
+        val cache = ComposerCache(state.drafts, state.pending)
+        saving = viewModelScope.launch {
+            try {
+                sessionPreferences.saveComposers(owner, cache)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _uiState.update { it.copy(snackbarMessage = "Không thể lưu tin chưa gửi trên thiết bị.") }
+            }
+        }
+    }
+
+    fun setDraft(room: Long, text: String, replyToId: Long?) {
+        val draft = Draft(text, replyToId)
+        _uiState.update { state ->
+            state.copy(drafts = if (draft == Draft()) state.drafts - room else state.drafts + (room to draft))
+        }
+        persistComposers()
+    }
 
     init {
         observePreferencesAndRealtime()
@@ -127,29 +162,38 @@ class MainChatViewModel(
 
     private fun observePreferencesAndRealtime() {
         viewModelScope.launch {
-            sessionPreferences.cachedUserFlow.collectLatest { cachedUser ->
-                _uiState.update { it.copy(currentUser = cachedUser) }
-                val username = cachedUser?.username
-                if (!username.isNullOrBlank() && initializedForUsername != username) {
-                    initializedForUsername = username
-                    stompClient.connect(username)
-                    refreshAll()
-                } else if (username.isNullOrBlank()) {
-                    initializedForUsername = null
-                    stompClient.disconnect()
+            sessionPreferences.chatSessionFlow.distinctUntilChanged().collectLatest { (user, url) ->
+                val owner = user?.let { "$url|${it.id}|${it.username}" }
+                if (_uiState.value.composerOwner == owner && user != null) {
+                    _uiState.update { it.copy(currentUser = user) }
+                    return@collectLatest
                 }
+                initializedForUsername = user?.username
+                stompClient.disconnect()
+                _uiState.update {
+                    MainChatUiState(serverBaseUrl = url, darkModePreference = it.darkModePreference,
+                        presenceMode = it.presenceMode, dynamicColorEnabled = it.dynamicColorEnabled)
+                }
+                if (owner == null) return@collectLatest
+                val cache = try {
+                    sessionPreferences.readComposers(owner)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    _uiState.update { it.copy(snackbarMessage = "Không thể khôi phục tin chưa gửi.") }
+                    ComposerCache()
+                }
+                _uiState.update {
+                    it.copy(currentUser = user, composerOwner = owner, drafts = cache.drafts, pending = cache.pending)
+                }
+                stompClient.connect(user.username)
+                refreshAll()
             }
         }
 
         viewModelScope.launch {
             sessionPreferences.presenceModeFlow.collectLatest { mode ->
                 _uiState.update { it.copy(presenceMode = mode) }
-            }
-        }
-
-        viewModelScope.launch {
-            sessionPreferences.serverBaseUrlFlow.collectLatest { url ->
-                _uiState.update { it.copy(serverBaseUrl = url) }
             }
         }
 
@@ -168,6 +212,7 @@ class MainChatViewModel(
         viewModelScope.launch {
             stompClient.isConnected.collectLatest { connected ->
                 _uiState.update { it.copy(isWsConnected = connected) }
+                if (connected) refreshConversations()
             }
         }
 
@@ -186,6 +231,7 @@ class MainChatViewModel(
         viewModelScope.launch {
             stompClient.deletionEvents.collectLatest { event ->
                 applyMessageDeletion(event)
+                refreshConversations()
             }
         }
 
@@ -200,20 +246,40 @@ class MainChatViewModel(
         val type = event.type?.uppercase().orEmpty()
         val myId = _uiState.value.currentUser?.id
 
+        if (type == "PEER_READ" || type == "MESSAGE_REACTIONS") {
+            val room = event.conversationId ?: return
+            val id = event.messageId ?: return
+            if (type == "PEER_READ") {
+                _uiState.update { it.copy(seenThrough = it.seenThrough + (room to maxOf(id, it.seenThrough[room] ?: 0L))) }
+            } else updateReactions(room, id, event.reactions.orEmpty())
+            return
+        }
+        if (type == "CONVERSATION_READ") {
+            val id = event.targetUserId
+            if (id != null && event.messageId != null &&
+                _uiState.value.messagesByConversation[id]?.lastOrNull()?.id == event.messageId) {
+                _uiState.update { it.copy(unreadCounts = it.unreadCounts - id) }
+            } else refreshConversations()
+            return
+        }
         if (type == "CONVERSATION_DELETED" && event.targetUserId != null) {
             val deletedConvId = event.targetUserId
             val wasActive = _uiState.value.activeConversationId == deletedConvId
             val remaining = _uiState.value.conversations.filterNot { it.id == deletedConvId }
-            stompClient.syncConversationSubscriptions(remaining.map { it.id })
             _uiState.update { state ->
                 state.copy(
                     conversations = remaining,
+                    drafts = state.drafts - deletedConvId,
+                    uploads = state.uploads - deletedConvId,
+                    pending = state.pending.filterNot { it.room == deletedConvId },
+                    seenThrough = state.seenThrough - deletedConvId,
                     messagesByConversation = state.messagesByConversation - deletedConvId,
                     groupMembersByConversation = state.groupMembersByConversation - deletedConvId,
                     groupJoinRequestsByConversation = state.groupJoinRequestsByConversation - deletedConvId,
                     hasMoreByConversation = state.hasMoreByConversation - deletedConvId,
                     oldestMessageIdByConversation = state.oldestMessageIdByConversation - deletedConvId,
                     unreadCounts = state.unreadCounts - deletedConvId,
+                    activeConversationId = state.activeConversationId?.takeUnless { it == deletedConvId },
                     snackbarMessage = if (wasActive && event.actorUserId != myId) {
                         "Nhóm hoặc cuộc trò chuyện đã được giải tán."
                     } else {
@@ -221,6 +287,7 @@ class MainChatViewModel(
                     }
                 )
             }
+            persistComposers()
             refreshConversations()
             return
         }
@@ -310,7 +377,6 @@ class MainChatViewModel(
             }
             repository.getConversations().fold(
                 onSuccess = { list ->
-                    stompClient.syncConversationSubscriptions(list.map { c -> c.id })
                     var activeGroupToSyncRequests: ConversationItemResponse? = null
                     _uiState.update { state ->
                         val updatedMembers = state.groupMembersByConversation.toMutableMap()
@@ -328,6 +394,7 @@ class MainChatViewModel(
                         }
                         state.copy(
                             conversations = list,
+                            unreadCounts = list.associate { it.id to it.unreadCount },
                             groupMembersByConversation = updatedMembers,
                             groupJoinRequestsByConversation = updatedRequests,
                             isConversationsLoading = false,
@@ -407,12 +474,9 @@ class MainChatViewModel(
     }
 
     fun openConversation(conversationId: Long) {
-        stompClient.subscribeConversation(conversationId)
         _uiState.update { state ->
-            val updatedUnread = state.unreadCounts.toMutableMap().apply { remove(conversationId) }
             state.copy(
                 activeConversationId = conversationId,
-                unreadCounts = updatedUnread,
                 inChatSearchQuery = ""
             )
         }
@@ -426,14 +490,16 @@ class MainChatViewModel(
         }
 
         viewModelScope.launch {
-            val hasLoadedBefore = _uiState.value.messagesByConversation.containsKey(conversationId)
+            val initialIds = _uiState.value.messagesByConversation[conversationId].orEmpty().map { it.id }.toSet()
+            val hasLoadedBefore = initialIds.isNotEmpty()
             _uiState.update { it.copy(isMessagesLoading = !hasLoadedBefore) }
             repository.getMessages(conversationId = conversationId, before = null, limit = 30).fold(
                 onSuccess = { history ->
+                    if (_uiState.value.activeConversationId != conversationId) return@fold
                     val isGroupHistory = history.conversationType.equals("GROUP", ignoreCase = true)
                     _uiState.update { state ->
                         val updatedMap = state.messagesByConversation.toMutableMap()
-                        updatedMap[conversationId] = history.messages
+                        updatedMap[conversationId] = history.withRealtime(updatedMap[conversationId].orEmpty(), initialIds)
 
                         val updatedHasMore = state.hasMoreByConversation.toMutableMap()
                         updatedHasMore[conversationId] = history.hasMore
@@ -442,12 +508,20 @@ class MainChatViewModel(
                         updatedOldest[conversationId] = history.oldestMessageId
 
                         state.copy(
+                            pending = state.pending.filterNot { item ->
+                                item.room == conversationId && history.messages.any {
+                                    it.clientMessageId == item.request.clientMessageId && it.sender.id == state.currentUser?.id
+                                }
+                            },
+                            seenThrough = state.seenThrough + (conversationId to maxOf(
+                                state.seenThrough[conversationId] ?: 0L, history.seenThroughId ?: 0L)),
                             messagesByConversation = updatedMap,
                             hasMoreByConversation = updatedHasMore,
                             oldestMessageIdByConversation = updatedOldest,
                             isMessagesLoading = false
                         )
                     }
+                    persistComposers()
                     if (isGroupHistory && targetConv == null) {
                         loadConversationMembers(conversationId)
                     }
@@ -464,10 +538,12 @@ class MainChatViewModel(
         }
     }
 
-    fun closeActiveConversation() {
+    fun closeActiveConversation(id: Long) {
+        if (_uiState.value.activeConversationId != id) return
         _uiState.update {
             it.copy(
                 activeConversationId = null,
+                isMessagesLoading = false,
                 inChatSearchQuery = ""
             )
         }
@@ -523,97 +599,100 @@ class MainChatViewModel(
         }
     }
 
-    fun sendTextMessage(
-        conversationId: Long,
-        rawText: String,
-        onSent: () -> Unit = {}
-    ) {
-        val trimmed = rawText.trim()
-        if (trimmed.isEmpty()) return
-
-        val detectedLink = extractFirstLink(trimmed)
-        val request = SendMessageRequest(
-            content = trimmed,
-            attachmentUrl = detectedLink?.url,
-            attachmentType = if (detectedLink != null) "LINK" else null,
-            attachmentName = detectedLink?.label
-        )
-
-        viewModelScope.launch {
-            _uiState.update { it.copy(isSendingMessage = true) }
-            repository.sendMessage(conversationId = conversationId, request = request).fold(
-                onSuccess = { messageDto ->
-                    appendMessageAndBumpConversation(messageDto, isFromActiveScreen = true)
-                    _uiState.update { it.copy(isSendingMessage = false) }
-                    onSent()
-                },
-                onFailure = { err ->
-                    _uiState.update {
-                        it.copy(
-                            isSendingMessage = false,
-                            snackbarMessage = err.message ?: "Gửi tin nhắn thất bại."
-                        )
-                    }
-                }
-            )
+    private fun updateReactions(room: Long, id: Long, values: Map<String, String>) {
+        _uiState.update { state ->
+            val messages = state.messagesByConversation[room] ?: return@update state
+            state.copy(messagesByConversation = state.messagesByConversation +
+                (room to messages.map { if (it.id == id) it.copy(reactions = values) else it }))
         }
     }
 
-    fun uploadAndSendAttachment(
-        conversationId: Long,
-        uri: Uri,
-        caption: String = "",
-        fallbackMime: String? = null,
-        onSent: () -> Unit = {}
-    ) {
+    fun react(message: MessageDto, emoji: String) {
+        val mine = message.reactions?.get(_uiState.value.currentUser?.id.toString())
         viewModelScope.launch {
-            _uiState.update { it.copy(isUploadingAttachment = true) }
-            repository.uploadFromUri(uri = uri, fallbackMime = fallbackMime).fold(
-                onSuccess = { uploaded ->
-                    val prefix = when (uploaded.kind.uppercase()) {
-                        "IMAGE" -> "[Hình ảnh]"
-                        "VIDEO" -> "[Video]"
-                        else -> "[Tệp]"
-                    }
-                    val trimmedCaption = caption.trim()
-                    val content = trimmedCaption.ifEmpty { "$prefix ${uploaded.fileName}" }
+            repository.react(message.conversationId, message.id, if (mine == emoji) "" else emoji)
+                .onSuccess { updateReactions(message.conversationId, message.id, it) }
+                .onFailure { _uiState.update { it.copy(snackbarMessage = "Không thể cập nhật cảm xúc.") } }
+        }
+    }
 
-                    val sendResult = repository.sendMessage(
-                        conversationId = conversationId,
-                        request = SendMessageRequest(
-                            content = content,
-                            attachmentUrl = uploaded.url,
-                            attachmentType = uploaded.kind,
-                            attachmentName = uploaded.fileName,
-                            attachmentSize = uploaded.fileSize
-                        )
-                    )
+    fun sendTextMessage(conversationId: Long, rawText: String, replyToId: Long?) {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty() || conversationId in _uiState.value.uploads) return
+        val detectedLink = extractFirstLink(trimmed)
+        _uiState.update { it.copy(drafts = it.drafts - conversationId) }
+        sendPending(PendingMessage(conversationId, SendMessageRequest(
+            content = trimmed,
+            attachmentUrl = detectedLink?.url,
+            attachmentType = if (detectedLink != null) "LINK" else null,
+            attachmentName = detectedLink?.label,
+            replyToId = replyToId
+        )))
+    }
 
-                    sendResult.fold(
-                        onSuccess = { messageDto ->
-                            appendMessageAndBumpConversation(messageDto, isFromActiveScreen = true)
-                            _uiState.update { it.copy(isUploadingAttachment = false) }
-                            onSent()
-                        },
-                        onFailure = { err ->
-                            _uiState.update {
-                                it.copy(
-                                    isUploadingAttachment = false,
-                                    snackbarMessage = err.message ?: "Không thể gửi tệp đính kèm."
-                                )
-                            }
-                        }
-                    )
-                },
-                onFailure = { err ->
-                    _uiState.update {
-                        it.copy(
-                            isUploadingAttachment = false,
-                            snackbarMessage = err.message ?: "Tải tệp lên máy chủ thất bại."
-                        )
+    fun dismissPending(item: PendingMessage) {
+        _uiState.update { it.copy(pending = it.pending - item) }
+        persistComposers()
+    }
+
+    fun sendPending(item: PendingMessage) {
+        val sending = item.copy(error = null)
+        if (sending in _uiState.value.pending) return
+        val owner = _uiState.value.composerOwner ?: return
+        _uiState.update { it.copy(pending = it.pending - item + sending) }
+        persistComposers()
+        val saved = saving
+        viewModelScope.launch {
+            saved?.join()
+            if (_uiState.value.composerOwner != owner || sending !in _uiState.value.pending) return@launch
+            repository.sendMessage(item.room, item.request)
+                .onSuccess { dto ->
+                    if (_uiState.value.composerOwner != owner || sending !in _uiState.value.pending) return@onSuccess
+                    dismissPending(sending)
+                    appendMessageAndBumpConversation(dto)
+                }
+                .onFailure { err ->
+                    _uiState.update { state ->
+                        state.copy(pending = state.pending.map {
+                            if (it == sending) it.copy(error = err.message ?: "Gửi thất bại") else it
+                        })
                     }
                 }
-            )
+        }
+    }
+
+    fun uploadAndSendAttachment(conversationId: Long, uri: Uri, fallbackMime: String) {
+        val state = _uiState.value
+        if (state.composerOwner == null || conversationId in state.uploads ||
+            state.conversations.none { it.id == conversationId && !it.isUnfriendedPrivate }) return
+        val draft = state.drafts[conversationId] ?: Draft()
+        _uiState.update { it.copy(uploads = it.uploads + (conversationId to draft)) }
+        viewModelScope.launch {
+            val result = repository.uploadFromUri(uri, fallbackMime)
+            val current = _uiState.value
+            if (current.composerOwner != state.composerOwner || current.uploads[conversationId] !== draft) return@launch
+            _uiState.update { it.copy(uploads = it.uploads - conversationId) }
+            if (current.conversations.none { it.id == conversationId && !it.isUnfriendedPrivate }) return@launch
+            val uploaded = result.getOrElse { err ->
+                _uiState.update { it.copy(snackbarMessage = err.message ?: "Tải tệp lên máy chủ thất bại.") }
+                return@launch
+            }
+            val prefix = when (uploaded.kind.uppercase()) {
+                "IMAGE" -> "[Hình ảnh]"
+                "VIDEO" -> "[Video]"
+                else -> "[Tệp]"
+            }
+            if (current.drafts[conversationId] === draft) {
+                _uiState.update { it.copy(drafts = it.drafts - conversationId) }
+            }
+            sendPending(PendingMessage(conversationId, SendMessageRequest(
+                content = draft.text.trim().ifEmpty { "$prefix ${uploaded.fileName}" },
+                attachmentUrl = uploaded.url,
+                attachmentType = uploaded.kind,
+                attachmentName = uploaded.fileName,
+                attachmentSize = uploaded.fileSize,
+                replyToId = draft.replyToId
+            )))
         }
     }
 
@@ -637,7 +716,6 @@ class MainChatViewModel(
             _uiState.update { it.copy(isCreatingConversation = true) }
             repository.createPrivateConversation(targetUserId).fold(
                 onSuccess = { created ->
-                    stompClient.subscribeConversation(created.id)
                     _uiState.update { state ->
                         val alreadyInList = state.conversations.any { it.id == created.id }
                         val updatedList = if (alreadyInList) {
@@ -700,7 +778,6 @@ class MainChatViewModel(
                 groupVisibility = normalizedVisibility
             ).fold(
                 onSuccess = { created ->
-                    stompClient.subscribeConversation(created.id)
                     val newItem = ConversationItemResponse(
                         id = created.id,
                         name = created.name ?: cleanName,
@@ -797,7 +874,6 @@ class MainChatViewModel(
                 onSuccess = { result ->
                     val statusUpper = result.status.uppercase()
                     if (statusUpper == "JOINED" || statusUpper == "ALREADY_MEMBER") {
-                        stompClient.subscribeConversation(result.conversationId)
                         _uiState.update { state ->
                             val exists = state.conversations.any { it.id == result.conversationId }
                             val updatedConvs = if (exists) {
@@ -1683,16 +1759,10 @@ class MainChatViewModel(
     }
 
     fun updateServerUrl(newUrl: String) {
+        if (SessionPreferences.normalizeServerUrl(newUrl) == sessionPreferences.currentBaseUrl) return
         viewModelScope.launch {
-            val normalized = sessionPreferences.setServerBaseUrl(newUrl)
-            stompClient.reconnectWithLatestEndpoint()
-            _uiState.update {
-                it.copy(
-                    serverBaseUrl = normalized,
-                    snackbarMessage = "Đã chuyển máy chủ sang $normalized"
-                )
-            }
-            refreshAll()
+            saving?.join()
+            sessionPreferences.setServerBaseUrl(newUrl)
         }
     }
 
@@ -1702,8 +1772,7 @@ class MainChatViewModel(
 
     fun deleteConversation(
         conversationId: Long,
-        customNotice: String? = null,
-        onDeleted: () -> Unit
+        customNotice: String? = null
     ) {
         viewModelScope.launch {
             repository.deleteConversation(conversationId).fold(
@@ -1718,10 +1787,13 @@ class MainChatViewModel(
                         else -> "Đã xóa cuộc trò chuyện."
                     }
                     val remaining = _uiState.value.conversations.filterNot { it.id == conversationId }
-                    stompClient.syncConversationSubscriptions(remaining.map { it.id })
                     _uiState.update { state ->
                         state.copy(
                             conversations = remaining,
+                            drafts = state.drafts - conversationId,
+                            uploads = state.uploads - conversationId,
+                            pending = state.pending.filterNot { it.room == conversationId },
+                            seenThrough = state.seenThrough - conversationId,
                             messagesByConversation = state.messagesByConversation - conversationId,
                             groupMembersByConversation = state.groupMembersByConversation - conversationId,
                             groupJoinRequestsByConversation = state.groupJoinRequestsByConversation - conversationId,
@@ -1732,7 +1804,7 @@ class MainChatViewModel(
                             snackbarMessage = defaultNotice
                         )
                     }
-                    onDeleted()
+                    persistComposers()
                 },
                 onFailure = { err ->
                     _uiState.update {
@@ -1790,6 +1862,8 @@ class MainChatViewModel(
     private fun applyMessageDeletion(event: DeleteMessagesResponse) {
         val deletedSet = event.deletedIds.toHashSet()
         if (deletedSet.isEmpty()) return
+        val draft = _uiState.value.drafts[event.conversationId]
+        if (draft != null && draft.replyToId in deletedSet) setDraft(event.conversationId, draft.text, null)
 
         _uiState.update { state ->
             val currentMessages = state.messagesByConversation[event.conversationId]
@@ -1839,9 +1913,37 @@ class MainChatViewModel(
     fun logout(onComplete: () -> Unit) {
         viewModelScope.launch {
             stompClient.disconnect()
+            _uiState.update { it.copy(drafts = emptyMap(), pending = emptyList(), uploads = emptyMap()) }
+            persistComposers()
+            saving?.join()
             repository.logout()
             _uiState.value = MainChatUiState(serverBaseUrl = sessionPreferences.currentBaseUrl)
             onComplete()
+        }
+    }
+
+    private var visibleRoom: Long? = null
+
+    fun setRoomVisible(id: Long, visible: Boolean) {
+        if (visible) {
+            visibleRoom = id
+        } else if (visibleRoom == id) {
+            visibleRoom = null
+        }
+    }
+
+    fun markRead(message: MessageDto) {
+        val state = _uiState.value
+        if (visibleRoom != message.conversationId || state.activeConversationId != message.conversationId ||
+            state.messagesByConversation[message.conversationId]?.lastOrNull()?.id != message.id) return
+        viewModelScope.launch {
+            repository.markRead(message.conversationId, message.id).onSuccess {
+                _uiState.update { state ->
+                    if (state.messagesByConversation[message.conversationId]?.lastOrNull()?.id == message.id)
+                        state.copy(unreadCounts = state.unreadCounts - message.conversationId)
+                    else state
+                }
+            }.onFailure { _uiState.update { it.copy(snackbarMessage = "Chưa đồng bộ được trạng thái đã đọc.") } }
         }
     }
 
@@ -1851,14 +1953,11 @@ class MainChatViewModel(
         if (!conversationExists) {
             refreshConversations()
         }
-        val isActive = state.activeConversationId == dto.conversationId
-        appendMessageAndBumpConversation(dto, isFromActiveScreen = isActive)
+        appendMessageAndBumpConversation(dto)
     }
 
-    private fun appendMessageAndBumpConversation(
-        dto: MessageDto,
-        isFromActiveScreen: Boolean
-    ) {
+    private fun appendMessageAndBumpConversation(dto: MessageDto) {
+        val before = _uiState.value.pending
         _uiState.update { state ->
             val currentList = state.messagesByConversation[dto.conversationId].orEmpty()
             val alreadyExists = currentList.any { it.id == dto.id }
@@ -1866,7 +1965,7 @@ class MainChatViewModel(
                 state.messagesByConversation
             } else {
                 state.messagesByConversation.toMutableMap().apply {
-                    put(dto.conversationId, currentList + dto)
+                    put(dto.conversationId, (currentList + dto).sortedBy { it.id })
                 }
             }
 
@@ -1887,7 +1986,7 @@ class MainChatViewModel(
                 state.currentUser?.username,
                 ignoreCase = true
             )
-            val updatedUnread = if (!isFromActiveScreen && !isFromMe && !alreadyExists) {
+            val updatedUnread = if (!isFromMe && !alreadyExists) {
                 state.unreadCounts.toMutableMap().apply {
                     put(dto.conversationId, (get(dto.conversationId) ?: 0) + 1)
                 }
@@ -1898,9 +1997,13 @@ class MainChatViewModel(
             state.copy(
                 messagesByConversation = updatedMessagesMap,
                 conversations = updatedConversations,
+                pending = if (isFromMe) state.pending.filterNot {
+                    it.room == dto.conversationId && it.request.clientMessageId == dto.clientMessageId
+                } else state.pending,
                 unreadCounts = updatedUnread
             )
         }
+        if (_uiState.value.pending != before) persistComposers()
     }
 
     private fun handlePresenceEvent(event: PresenceEvent) {

@@ -71,6 +71,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -216,7 +217,13 @@ fun ProfileScreen(
         AlertDialog(
             onDismissRequest = { showLogoutConfirm = false },
             title = { Text("Đăng xuất tài khoản") },
-            text = { Text("Bạn có chắc chắn muốn đăng xuất khỏi thiết bị này không?") },
+            text = {
+                Text(
+                    if (uiState.drafts.isNotEmpty() || uiState.pending.isNotEmpty())
+                        "Đăng xuất sẽ xóa bản nháp và tin chưa gửi của tài khoản này trên thiết bị."
+                    else "Bạn có chắc chắn muốn đăng xuất khỏi thiết bị này không?"
+                )
+            },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -629,7 +636,7 @@ fun ProfileScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable(enabled = !isCheckingUpdate) {
+                                .clickable(enabled = !BuildConfig.DEBUG && !isCheckingUpdate, role = Role.Button) {
                                     isCheckingUpdate = true
                                     updateStatusText = "Đang kiểm tra bản phát hành mới..."
                                     coroutineScope.launch {
@@ -659,7 +666,7 @@ fun ProfileScreen(
                             Spacer(modifier = Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Kiểm tra cập nhật",
+                                    text = if (BuildConfig.DEBUG) "Bản thử nghiệm (debug)" else "Kiểm tra cập nhật",
                                     style = MaterialTheme.typography.titleSmall,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -677,31 +684,9 @@ fun ProfileScreen(
                                     strokeWidth = 2.dp,
                                     modifier = Modifier.size(20.dp)
                                 )
-                            } else {
-                                TextButton(
-                                    onClick = {
-                                        isCheckingUpdate = true
-                                        updateStatusText = "Đang kiểm tra bản phát hành mới..."
-                                        coroutineScope.launch {
-                                            AppUpdateChecker.checkForUpdates()
-                                                .onSuccess { info ->
-                                                    updateStatusText = if (info.hasUpdate) {
-                                                        "Có bản mới ${info.latestTag} (hiện tại v${info.currentVersion})"
-                                                    } else {
-                                                        "Đang dùng bản mới nhất (v${info.currentVersion})"
-                                                    }
-                                                    updateDialogInfo = info
-                                                }
-                                                .onFailure { err ->
-                                                    updateStatusText = err.message ?: "Không thể kiểm tra cập nhật."
-                                                }
-                                            isCheckingUpdate = false
-                                        }
-                                    },
-                                    modifier = Modifier.heightIn(min = 48.dp)
-                                ) {
-                                    Text("Kiểm tra")
-                                }
+                            } else if (!BuildConfig.DEBUG) {
+                                Text("Kiểm tra", color = MaterialTheme.colorScheme.primary,
+                                    style = MaterialTheme.typography.labelLarge)
                             }
                         }
                     }

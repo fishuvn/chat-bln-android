@@ -2,12 +2,14 @@ package nhom3.chatbln.android.data.local
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.google.gson.Gson
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -17,6 +19,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import nhom3.chatbln.android.data.model.CachedUser
+import nhom3.chatbln.android.data.model.ComposerCache
 
 enum class UserPresenceMode(val rawValue: String, val title: String, val shortTitle: String) {
     ONLINE("ONLINE", "Trực tuyến (Online)", "Trực tuyến"),
@@ -48,6 +51,23 @@ class SessionPreferences(context: Context) {
     private val gson = Gson()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val composers = PreferenceDataStoreFactory.create {
+        appContext.noBackupFilesDir.resolve("chat-composers.preferences_pb")
+    }
+
+    suspend fun readComposers(owner: String): ComposerCache {
+        val raw = composers.data.first()[stringPreferencesKey(owner)] ?: return ComposerCache()
+        return gson.fromJson(raw, ComposerCache::class.java).restored()
+    }
+
+    suspend fun saveComposers(owner: String, cache: ComposerCache) {
+        val key = stringPreferencesKey(owner)
+        composers.edit {
+            if (cache.drafts.isEmpty() && cache.pending.isEmpty()) it.remove(key)
+            else it[key] = gson.toJson(cache)
+        }
+    }
+
     @Volatile
     var currentToken: String? = null
         private set
@@ -69,9 +89,11 @@ class SessionPreferences(context: Context) {
         prefs[KEY_AUTH_TOKEN]?.takeIf { it.isNotBlank() }
     }
 
-    val cachedUserFlow: Flow<CachedUser?> = appContext.sessionDataStore.data.map { prefs ->
-        val raw = prefs[KEY_CACHED_USER] ?: return@map null
-        runCatching { gson.fromJson(raw, CachedUser::class.java) }.getOrNull()
+    val chatSessionFlow = appContext.sessionDataStore.data.map { prefs ->
+        val user = prefs[KEY_CACHED_USER]?.takeIf { !prefs[KEY_AUTH_TOKEN].isNullOrBlank() }?.let { raw ->
+            runCatching { gson.fromJson(raw, CachedUser::class.java) }.getOrNull()
+        }
+        user to normalizeServerUrl(prefs[KEY_SERVER_BASE_URL])
     }
 
     val darkModeFlow: Flow<Boolean?> = appContext.sessionDataStore.data.map { prefs ->
@@ -102,10 +124,11 @@ class SessionPreferences(context: Context) {
         return token to user
     }
 
-    suspend fun saveAuthSession(token: String, user: CachedUser) {
+    suspend fun saveAuthSession(token: String, user: CachedUser, server: String) {
         val cleanToken = token.trim()
-        currentToken = cleanToken
         appContext.sessionDataStore.edit { prefs ->
+            check(normalizeServerUrl(prefs[KEY_SERVER_BASE_URL]) == server) { "Máy chủ đã thay đổi. Vui lòng đăng nhập lại." }
+            currentToken = cleanToken
             prefs[KEY_AUTH_TOKEN] = cleanToken
             prefs[KEY_CACHED_USER] = gson.toJson(user)
         }
@@ -113,7 +136,8 @@ class SessionPreferences(context: Context) {
 
     suspend fun updateCachedUser(user: CachedUser) {
         appContext.sessionDataStore.edit { prefs ->
-            prefs[KEY_CACHED_USER] = gson.toJson(user)
+            val cached = prefs[KEY_CACHED_USER] ?: return@edit
+            if (gson.fromJson(cached, CachedUser::class.java).id == user.id) prefs[KEY_CACHED_USER] = gson.toJson(user)
         }
     }
 
@@ -144,11 +168,15 @@ class SessionPreferences(context: Context) {
     }
 
     suspend fun setServerBaseUrl(rawUrl: String): String {
-        val normalized = normalizeServerUrl(rawUrl)
-        currentBaseUrl = normalized
+        val normalized = validServerUrl(rawUrl) ?: return currentBaseUrl
+        if (normalized == currentBaseUrl) return normalized
         appContext.sessionDataStore.edit { prefs ->
+            prefs.remove(KEY_AUTH_TOKEN)
+            prefs.remove(KEY_CACHED_USER)
             prefs[KEY_SERVER_BASE_URL] = normalized
         }
+        currentToken = null
+        currentBaseUrl = normalized
         return normalized
     }
 
@@ -175,6 +203,14 @@ class SessionPreferences(context: Context) {
         private val KEY_DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         private val KEY_PRESENCE_MODE = stringPreferencesKey("presence_mode")
         private val KEY_SERVER_BASE_URL = stringPreferencesKey("server_base_url")
+
+        fun validServerUrl(input: String): String? {
+            val base = normalizeServerUrl(input)
+            val url = base.toHttpUrlOrNull() ?: return null
+            if (url.username.isNotEmpty() || url.password.isNotEmpty() || url.query != null ||
+                url.fragment != null || "://" in base.substringAfter("://")) return null
+            return base
+        }
 
         fun normalizeServerUrl(input: String?): String {
             val trimmed = input?.trim().orEmpty()

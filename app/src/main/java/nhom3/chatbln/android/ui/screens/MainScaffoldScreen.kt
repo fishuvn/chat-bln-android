@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.foundation.layout.statusBarsPadding
+import nhom3.chatbln.android.BuildConfig
 import nhom3.chatbln.android.data.remote.AppUpdateChecker
 import nhom3.chatbln.android.data.remote.AppUpdateInfo
 import nhom3.chatbln.android.ui.components.QuietSignalBrandMark
@@ -95,6 +96,7 @@ fun MainScaffoldScreen(
     var showUpdateDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
+        if (BuildConfig.DEBUG) return@LaunchedEffect
         AppUpdateChecker.checkForUpdates().onSuccess { info ->
             if (info.hasUpdate) {
                 availableUpdate = info

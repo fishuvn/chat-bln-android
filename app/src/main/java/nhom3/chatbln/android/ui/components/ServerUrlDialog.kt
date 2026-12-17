@@ -35,6 +35,7 @@ fun ServerUrlDialog(
 ) {
     var draftUrl by rememberSaveable(currentUrl) { mutableStateOf(currentUrl) }
 
+    val server = SessionPreferences.validServerUrl(draftUrl)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -51,6 +52,12 @@ fun ServerUrlDialog(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+
+                if (server == null) {
+                    Text("Địa chỉ máy chủ không hợp lệ.", color = MaterialTheme.colorScheme.error)
+                } else if (server != currentUrl) {
+                    Text("Đổi máy chủ cần đăng nhập lại. Bản nháp vẫn được giữ cho máy chủ cũ.")
+                }
 
                 OutlinedTextField(
                     value = draftUrl,
@@ -89,9 +96,8 @@ fun ServerUrlDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = {
-                    onSave(SessionPreferences.normalizeServerUrl(draftUrl))
-                },
+                enabled = server != null,
+                onClick = { server?.let(onSave) },
                 modifier = Modifier.heightIn(min = 48.dp)
             ) {
                 Text("Lưu cấu hình")

@@ -7,9 +7,14 @@ plugins {
 }
 
 val keystorePath: String? = System.getenv("ANDROID_KEYSTORE_PATH")
-val hasCustomKeystore: Boolean = !keystorePath.isNullOrBlank() && file(keystorePath).exists()
-val ciVersionName: String? = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() }
-val ciVersionCode: Int? = System.getenv("APP_VERSION_CODE")?.toIntOrNull()
+val hasCustomKeystore = !keystorePath.isNullOrBlank()
+if (hasCustomKeystore) require(file(keystorePath!!).isFile) { "Missing Android keystore" }
+val appVersion = System.getenv("APP_VERSION_NAME") ?: rootProject.file("VERSION").readText().trim()
+require(Regex("[1-9][0-9]{0,2}\\.(10|[0-9])\\.(10|[0-9])").matches(appVersion)) { "Invalid VERSION" }
+val (major, minor, patch) = appVersion.split('.').map(String::toInt)
+val baseVersionCode = major * 10000 + minor * 100 + patch
+require(baseVersionCode <= 2_099_999) { "APK versionCode exceeds the Android limit" }
+System.getenv("APP_VERSION_CODE")?.let { require(it == baseVersionCode.toString()) { "Inconsistent APP_VERSION_CODE" } }
 
 android {
     namespace = "nhom3.chatbln.android"
@@ -19,8 +24,8 @@ android {
         applicationId = "nhom3.chatbln.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = ciVersionCode ?: 10000
-        versionName = ciVersionName ?: "1.0.0"
+        versionCode = baseVersionCode
+        versionName = appVersion
 
         vectorDrawables {
             useSupportLibrary = true
@@ -31,9 +36,9 @@ android {
         if (hasCustomKeystore) {
             create("releaseSign") {
                 storeFile = file(keystorePath!!)
-                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: "chatbln123"
-                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: "chatbln"
-                keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: "chatbln123"
+                storePassword = requireNotNull(System.getenv("ANDROID_KEYSTORE_PASSWORD"))
+                keyAlias = requireNotNull(System.getenv("ANDROID_KEY_ALIAS"))
+                keyPassword = requireNotNull(System.getenv("ANDROID_KEY_PASSWORD"))
             }
         }
     }
@@ -51,11 +56,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = if (hasCustomKeystore) {
-                signingConfigs.getByName("releaseSign")
-            } else {
-                signingConfigs.getByName("debug")
-            }
+            if (hasCustomKeystore) signingConfig = signingConfigs.getByName("releaseSign")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -107,6 +108,7 @@ androidComponents {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)

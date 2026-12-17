@@ -1,5 +1,10 @@
 package nhom3.chatbln.android.ui.screens
 
+import android.app.DownloadManager
+import android.content.Context
+import android.net.Uri
+import android.widget.Toast
+import nhom3.chatbln.android.ChatBlnApp
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -27,7 +32,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -115,6 +131,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -146,8 +163,18 @@ fun ChatRoomScreen(
     val animationsEnabled = rememberAnimationsEnabled()
     val context = LocalContext.current
 
-    var composerValue by rememberSaveable(stateSaver = TextFieldValue.Saver) {
-        mutableStateOf(TextFieldValue(""))
+    val isUploading = conversationId in uiState.uploads
+    val draft = uiState.editorDraft(conversationId)
+    val text = draft?.text.orEmpty()
+    var editor by remember(uiState.composerOwner, conversationId) {
+        mutableStateOf(TextFieldValue(text, TextRange(text.length)))
+    }
+    val composerValue = if (editor.text == text) editor else TextFieldValue(text, TextRange(text.length))
+    val replyId = draft?.replyToId
+
+    fun updateEditor(value: TextFieldValue) {
+        editor = value
+        if (text != value.text) viewModel.setDraft(conversationId, value.text, replyId)
     }
     var showAttachmentMenu by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
@@ -157,6 +184,9 @@ fun ChatRoomScreen(
     var showSearchBar by rememberSaveable { mutableStateOf(false) }
     var previewImageUrl by rememberSaveable { mutableStateOf<String?>(null) }
     var isSelectionMode by rememberSaveable { mutableStateOf(false) }
+    var resumed by remember { mutableStateOf(false) }
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
     var selectedMessageIds by remember { mutableStateOf(setOf<Long>()) }
     var pendingDeleteIds by remember { mutableStateOf<List<Long>>(emptyList()) }
 
@@ -177,10 +207,25 @@ fun ChatRoomScreen(
         viewModel.openConversation(conversationId)
     }
 
+    LifecycleResumeEffect(conversationId) {
+        resumed = true
+        viewModel.setRoomVisible(conversationId, true)
+        onPauseOrDispose {
+            resumed = false
+            viewModel.setRoomVisible(conversationId, false)
+        }
+    }
+
     DisposableEffect(conversationId) {
         onDispose {
-            viewModel.closeActiveConversation()
+            viewModel.closeActiveConversation(conversationId)
         }
+    }
+
+    var opened by remember(conversationId) { mutableStateOf(false) }
+    LaunchedEffect(uiState.activeConversationId) {
+        if (uiState.activeConversationId == conversationId) opened = true
+        else if (opened && uiState.activeConversationId == null) onNavigateBack()
     }
 
     LaunchedEffect(uiState.snackbarMessage) {
@@ -231,63 +276,57 @@ fun ChatRoomScreen(
         }
     }
 
-    // Auto-scroll to latest message when new message arrives at the end
-    val latestMessageId = visibleMessages.lastOrNull()?.id
-    LaunchedEffect(latestMessageId) {
-        if (visibleMessages.isNotEmpty() && !showSearchBar) {
-            if (animationsEnabled) {
-                listState.animateScrollToItem(visibleMessages.lastIndex)
-            } else {
-                listState.scrollToItem(visibleMessages.lastIndex)
-            }
+    val byId = remember(allMessages) { allMessages.associateBy { it.id } }
+    val reply = byId[replyId]
+    val pending = uiState.pending.filter { it.room == conversationId && !showSearchBar }
+    val unread = uiState.unreadCounts[conversationId] ?: 0
+    val latest = allMessages.lastOrNull()
+    val lastIndex = visibleMessages.size + pending.size + if (hasMore) 1 else 0
+    val endKey = "end-${latest?.id}-${pending.lastOrNull()?.request?.clientMessageId}"
+    var follow by remember(conversationId) { mutableStateOf(true) }
+    LaunchedEffect(conversationId, endKey, showSearchBar, resumed, uiState.isMessagesLoading, unread) {
+        if (showSearchBar || !resumed || uiState.isMessagesLoading || lastIndex == 0) return@LaunchedEffect
+        if (follow && !listState.isScrollInProgress) listState.scrollToItem(lastIndex)
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val end = info.visibleItemsInfo.lastOrNull()
+            end?.key == endKey && end.offset + end.size <= info.viewportEndOffset
+        }.collect { atBottom ->
+            follow = atBottom
+            if (atBottom && latest != null && unread > 0) viewModel.markRead(latest)
         }
     }
 
-    // Separate pickers for Image, Video, and Document attachments
-    val pickImageLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            val caption = composerValue.text
-            composerValue = TextFieldValue("")
-            viewModel.uploadAndSendAttachment(
-                conversationId = conversationId,
-                uri = uri,
-                caption = caption,
-                fallbackMime = "image/jpeg"
-            )
-        }
+    fun startReply(message: MessageDto) {
+        if (conversation.isUnfriendedPrivate || isSelectionMode) return
+        viewModel.setDraft(conversationId, text, message.id)
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     }
+
+    fun sendDraft() {
+        if (text.isBlank() || isUploading) return
+        follow = true
+        editor = TextFieldValue("")
+        viewModel.sendTextMessage(conversationId, text, replyId)
+    }
+
+    fun sendAttachment(uri: Uri?, mime: String) {
+        if (uri == null) return
+        follow = true
+        viewModel.uploadAndSendAttachment(conversationId, uri, mime)
+    }
+
+    val pickImageLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { sendAttachment(it, "image/jpeg") }
 
     val pickVideoLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            val caption = composerValue.text
-            composerValue = TextFieldValue("")
-            viewModel.uploadAndSendAttachment(
-                conversationId = conversationId,
-                uri = uri,
-                caption = caption,
-                fallbackMime = "video/mp4"
-            )
-        }
-    }
+        ActivityResultContracts.PickVisualMedia()
+    ) { sendAttachment(it, "video/mp4") }
 
     val pickDocumentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            val caption = composerValue.text
-            composerValue = TextFieldValue("")
-            viewModel.uploadAndSendAttachment(
-                conversationId = conversationId,
-                uri = uri,
-                caption = caption,
-                fallbackMime = "application/octet-stream"
-            )
-        }
-    }
+        ActivityResultContracts.OpenDocument()
+    ) { sendAttachment(it, "application/octet-stream") }
 
     if (showEmojiSheet) {
         EmojiPickerSheet(
@@ -302,10 +341,7 @@ fun ChatRoomScreen(
                     append(currentText.substring(end))
                 }
                 val nextCursor = start + emoji.length
-                composerValue = TextFieldValue(
-                    text = newText,
-                    selection = TextRange(nextCursor)
-                )
+                updateEditor(TextFieldValue(newText, TextRange(nextCursor)))
             },
             onDismiss = { showEmojiSheet = false }
         )
@@ -445,9 +481,7 @@ fun ChatRoomScreen(
             },
             onDeleteConversation = {
                 showInfoSheet = false
-                viewModel.deleteConversation(conversationId = conversationId) {
-                    onNavigateBack()
-                }
+                viewModel.deleteConversation(conversationId = conversationId)
             },
             onDismiss = { showInfoSheet = false }
         )
@@ -462,8 +496,7 @@ fun ChatRoomScreen(
         val allPendingMine = targetMessages.isNotEmpty() && targetMessages.all { msg ->
             msg.sender.username.equals(currentUsername, ignoreCase = true)
         }
-        val canDeleteForEveryone = !conversation.isGroup ||
-            conversation.isCurrentUserGroupAdmin ||
+        val canDeleteForEveryone = (conversation.isGroup && conversation.isCurrentUserGroupAdmin) ||
             allPendingMine
 
         AlertDialog(
@@ -475,7 +508,7 @@ fun ChatRoomScreen(
             title = {
                 Text(
                     text = if (pendingDeleteIds.size == 1) {
-                        "Xóa tin nhắn"
+                        if (isSelectionMode) "Xóa tin nhắn" else "Tùy chọn tin nhắn"
                     } else {
                         "Xóa ${pendingDeleteIds.size} tin nhắn đã chọn"
                     },
@@ -485,11 +518,31 @@ fun ChatRoomScreen(
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (!isSelectionMode && targetMessages.size == 1) {
+                        val message = targetMessages.first()
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                            listOf("👍", "❤️", "😄", "🔥").forEach { emoji ->
+                                val mine = message.reactions?.get(uiState.currentUser?.id.toString()) == emoji
+                                TextButton(onClick = {
+                                    pendingDeleteIds = emptyList()
+                                    viewModel.react(message, emoji)
+                                }, modifier = Modifier.size(48.dp), contentPadding = PaddingValues(0.dp)) {
+                                    Text(if (mine) "$emoji ✓" else emoji)
+                                }
+                            }
+                        }
+                        if (!conversation.isUnfriendedPrivate) {
+                            OutlinedButton(onClick = {
+                                pendingDeleteIds = emptyList()
+                                startReply(message)
+                            }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Trả lời") }
+                        }
+                    }
                     Text(
                         text = if (canDeleteForEveryone) {
                             "Chọn cách xóa tin nhắn trong cuộc trò chuyện này:"
                         } else {
-                            "Trong nhóm trò chuyện, bạn chỉ có thể thu hồi tin nhắn của chính mình (hoặc khi là Trưởng nhóm). Bạn vẫn có thể xóa ở phía mình:"
+                            "Bạn chỉ có thể thu hồi tin nhắn của mình. Những tin đã chọn có thể xóa ở phía bạn."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -869,7 +922,7 @@ fun ChatRoomScreen(
                     )
                 }
 
-                if (uiState.isUploadingAttachment) {
+                if (isUploading) {
                     LinearProgressIndicator(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1037,6 +1090,17 @@ fun ChatRoomScreen(
                             thickness = 1.dp,
                             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
                         )
+                        AnimatedVisibility(
+                            visible = replyId != null,
+                            enter = fadeIn(tween(if (animationsEnabled) 150 else 0)),
+                            exit = fadeOut(tween(if (animationsEnabled) 120 else 0))
+                        ) {
+                            Row(Modifier.padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Trả lời ${reply?.quote ?: "tin gốc chưa tải"}", modifier = Modifier.weight(1f),
+                                    color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                IconButton(onClick = { viewModel.setDraft(conversationId, text, null) }) { Icon(Icons.Outlined.Close, "Hủy trả lời") }
+                            }
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1048,7 +1112,7 @@ fun ChatRoomScreen(
                             Box {
                                 IconButton(
                                     onClick = { showAttachmentMenu = true },
-                                    enabled = !uiState.isUploadingAttachment,
+                                    enabled = !isUploading,
                                     modifier = Modifier.size(48.dp)
                                 ) {
                                     Icon(
@@ -1125,7 +1189,7 @@ fun ChatRoomScreen(
 
                             OutlinedTextField(
                                 value = composerValue,
-                                onValueChange = { composerValue = it },
+                                onValueChange = ::updateEditor,
                                 placeholder = { Text("Nhập tin nhắn...") },
                                 maxLines = 4,
                                 shape = RoundedCornerShape(20.dp),
@@ -1133,50 +1197,19 @@ fun ChatRoomScreen(
                                     capitalization = KeyboardCapitalization.Sentences,
                                     imeAction = ImeAction.Send
                                 ),
-                                keyboardActions = KeyboardActions(
-                                    onSend = {
-                                        val textToSend = composerValue.text
-                                        if (textToSend.isNotBlank() && !uiState.isSendingMessage) {
-                                            composerValue = TextFieldValue("")
-                                            viewModel.sendTextMessage(
-                                                conversationId = conversationId,
-                                                rawText = textToSend
-                                            )
-                                        }
-                                    }
-                                ),
+                                keyboardActions = KeyboardActions(onSend = { sendDraft() }),
                                 modifier = Modifier.weight(1f)
                             )
 
                             Spacer(modifier = Modifier.width(6.dp))
 
-                            val canSend = composerValue.text.isNotBlank() && !uiState.isSendingMessage
+                            val canSend = !isUploading && composerValue.text.isNotBlank()
                             FilledIconButton(
-                                onClick = {
-                                    val textToSend = composerValue.text
-                                    if (textToSend.isNotBlank()) {
-                                        composerValue = TextFieldValue("")
-                                        viewModel.sendTextMessage(
-                                            conversationId = conversationId,
-                                            rawText = textToSend
-                                        )
-                                    }
-                                },
+                                onClick = { sendDraft() },
                                 enabled = canSend,
                                 modifier = Modifier.size(48.dp)
                             ) {
-                                if (uiState.isSendingMessage) {
-                                    CircularProgressIndicator(
-                                        strokeWidth = 2.dp,
-                                        color = MaterialTheme.colorScheme.onPrimary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Outlined.Send,
-                                        contentDescription = "Gửi tin nhắn"
-                                    )
-                                }
+                                Icon(Icons.AutoMirrored.Outlined.Send, "Gửi tin nhắn")
                             }
                         }
                     }
@@ -1197,7 +1230,7 @@ fun ChatRoomScreen(
                     )
                 }
 
-                visibleMessages.isEmpty() -> {
+                visibleMessages.isEmpty() && pending.isEmpty() -> {
                     val isFiltering = showSearchBar && uiState.inChatSearchQuery.isNotBlank()
                     Column(
                         modifier = Modifier
@@ -1299,6 +1332,9 @@ fun ChatRoomScreen(
 
                             MessageBubbleItem(
                                 message = message,
+                                quote = message.replyToId?.let { byId[it]?.quote ?: "Tin gốc hiện không có trong lịch sử đã tải" },
+                                seen = message.id <= (uiState.seenThrough[conversationId] ?: 0L),
+                                onReply = { startReply(message) },
                                 isMe = isMe,
                                 isGroupConversation = conversation.isGroup,
                                 isGroupedWithPrev = isGroupedWithPrev,
@@ -1324,8 +1360,32 @@ fun ChatRoomScreen(
                                 onPreviewImage = { previewImageUrl = it }
                             )
                         }
+                        itemsIndexed(pending, key = { _, item -> item.request.clientMessageId }) { _, item ->
+                            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+                                Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+                                    Text(item.request.content, modifier = Modifier.padding(12.dp))
+                                }
+                                if (item.error == null) Text("Đang gửi…", style = MaterialTheme.typography.labelSmall)
+                                else {
+                                    Text(item.error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+                                    Row {
+                                        TextButton(enabled = !uiState.isMessagesLoading, onClick = { viewModel.sendPending(item) }) { Text("Gửi lại") }
+                                        TextButton(onClick = { viewModel.dismissPending(item) }) { Text("Bỏ") }
+                                    }
+                                }
+                            }
+                        }
+                        item(key = endKey) { Spacer(Modifier.height(1.dp)) }
                     }
                 }
+            }
+            if (unread > 0 && !showSearchBar && !follow && !uiState.isMessagesLoading) {
+                Button(modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp), onClick = {
+                    scope.launch {
+                        if (animationsEnabled) listState.animateScrollToItem(lastIndex)
+                        else listState.scrollToItem(lastIndex)
+                    }
+                }) { Text("↓ $unread tin mới") }
             }
         }
     }
@@ -1335,6 +1395,9 @@ fun ChatRoomScreen(
 @Composable
 private fun MessageBubbleItem(
     message: MessageDto,
+    quote: String?,
+    seen: Boolean,
+    onReply: () -> Unit,
     isMe: Boolean,
     isGroupConversation: Boolean,
     isGroupedWithPrev: Boolean,
@@ -1421,10 +1484,19 @@ private fun MessageBubbleItem(
             .padding(top = if (hasTopClusterBreak) 8.dp else 0.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(rowBackground)
+            .pointerInput(message.id, isSelectionMode, isMe) {
+                if (isSelectionMode) return@pointerInput
+                var distance = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { distance = 0f },
+                    onDragEnd = { if (distance > 56.dp.toPx()) onReply() }
+                ) { _, dx -> distance += dx }
+            }
             .semantics {
                 if (!isSelectionMode) {
                     customActions = listOf(
-                        CustomAccessibilityAction("Tùy chọn xóa tin nhắn") {
+                        CustomAccessibilityAction("Trả lời") { onReply(); true },
+                        CustomAccessibilityAction("Tùy chọn tin nhắn") {
                             onLongPressMessage()
                             true
                         }
@@ -1525,6 +1597,10 @@ private fun MessageBubbleItem(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        if (quote != null) {
+                            Text("↪ $quote", style = MaterialTheme.typography.labelMedium,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
                         if (attachmentType == "IMAGE" && !resolvedAttachmentUrl.isNullOrBlank()) {
                             val imageRequest = remember(resolvedAttachmentUrl, context) {
                                 ImageRequest.Builder(context)
@@ -1537,7 +1613,7 @@ private fun MessageBubbleItem(
                             AsyncImage(
                                 model = imageRequest,
                                 contentDescription = message.attachmentName ?: "Hình ảnh đính kèm",
-                                contentScale = ContentScale.Crop,
+                                contentScale = ContentScale.Fit,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 120.dp, max = 240.dp)
@@ -1567,7 +1643,7 @@ private fun MessageBubbleItem(
                                 title = message.attachmentName?.takeIf { it.isNotBlank() }
                                     ?: "Video đính kèm",
                                 subtitle = listOfNotNull(
-                                    "Nhấn để phát video",
+                                    "Nhấn để tải video",
                                     message.attachmentSize?.takeIf { it.isNotBlank() }
                                 ).joinToString(" · "),
                                 isMe = isMe,
@@ -1575,7 +1651,7 @@ private fun MessageBubbleItem(
                                     if (isSelectionMode) {
                                         onToggleSelect()
                                     } else {
-                                        runCatching { uriHandler.openUri(resolvedAttachmentUrl) }
+                                        downloadAttachment(context, resolvedAttachmentUrl)
                                     }
                                 },
                                 onLongClick = {
@@ -1600,7 +1676,7 @@ private fun MessageBubbleItem(
                                     if (isSelectionMode) {
                                         onToggleSelect()
                                     } else {
-                                        runCatching { uriHandler.openUri(resolvedAttachmentUrl) }
+                                        downloadAttachment(context, resolvedAttachmentUrl)
                                     }
                                 },
                                 onLongClick = {
@@ -1678,10 +1754,16 @@ private fun MessageBubbleItem(
                     }
                 }
 
+                if (!message.reactions.isNullOrEmpty()) {
+                    Text(message.reactions.values.groupingBy { it }.eachCount().entries.joinToString("  ") {
+                        "${it.key} ${it.value}"
+                    }, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(4.dp))
+                }
                 val timeText = formatMessageTime(message.createdAt)
-                if (!isGroupedWithNext && timeText.isNotEmpty()) {
+                if (isMe || (!isGroupedWithNext && timeText.isNotEmpty())) {
+                    val receipt = if (!isMe) "" else if (seen) " · Đã xem" else " · Đã gửi"
                     Text(
-                        text = timeText,
+                        text = timeText + receipt,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
@@ -1758,5 +1840,22 @@ private fun AttachmentActionRow(
             tint = subColor,
             modifier = Modifier.size(16.dp)
         )
+    }
+}
+
+internal fun downloadAttachment(context: Context, url: String) {
+    val session = (context.applicationContext as ChatBlnApp).container.sessionPreferences
+    val token = session.currentToken
+    if (token.isNullOrBlank() || !url.startsWith(session.currentBaseUrl.trimEnd('/') + "/uploads/")) {
+        Toast.makeText(context, "Không thể tải tệp này.", Toast.LENGTH_SHORT).show()
+        return
+    }
+    runCatching {
+        val request = DownloadManager.Request(Uri.parse(url))
+            .addRequestHeader("Authorization", "Bearer $token")
+            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+        requireNotNull(context.getSystemService(DownloadManager::class.java)).enqueue(request)
+    }.onFailure {
+        Toast.makeText(context, "Không thể tải tệp. Vui lòng thử lại.", Toast.LENGTH_SHORT).show()
     }
 }

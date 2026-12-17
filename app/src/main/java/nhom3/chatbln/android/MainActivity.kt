@@ -167,7 +167,6 @@ private fun ChatBlnRootNavHost(
                 isLoading = authState.isLoading,
                 errorMessage = authState.errorMessage,
                 infoMessage = authState.forgotInfoMessage,
-                generatedOtpHint = authState.forgotGeneratedOtp,
                 serverBaseUrl = authState.serverBaseUrl,
                 onSendOtp = authViewModel::requestForgotPasswordOtp,
                 onVerifyOtp = authViewModel::verifyForgotPasswordOtp,

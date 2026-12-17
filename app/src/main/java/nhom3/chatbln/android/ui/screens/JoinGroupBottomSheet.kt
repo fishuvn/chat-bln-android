@@ -282,11 +282,13 @@ fun JoinGroupBottomSheet(
                                         }
                                     }
 
-                                    Text(
-                                        text = "${preview.memberCount} thành viên",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                    preview.memberCount?.let { count ->
+                                        Text(
+                                            text = "$count thành viên",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                             }
                         }

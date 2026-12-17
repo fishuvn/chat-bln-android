@@ -73,7 +73,6 @@ fun ForgotPasswordScreen(
     isLoading: Boolean,
     errorMessage: String?,
     infoMessage: String?,
-    generatedOtpHint: String?,
     serverBaseUrl: String,
     onSendOtp: (email: String, onOtpIssued: () -> Unit) -> Unit,
     onVerifyOtp: (email: String, otp: String) -> Unit,
@@ -283,22 +282,6 @@ fun ForgotPasswordScreen(
                     }
 
                     2 -> {
-                        if (!generatedOtpHint.isNullOrBlank()) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                AssistChip(
-                                    onClick = {
-                                        otpCode = generatedOtpHint
-                                        if (errorMessage != null) onClearError()
-                                    },
-                                    label = { Text("Điền nhanh mã $generatedOtpHint") },
-                                    modifier = Modifier.heightIn(min = 48.dp)
-                                )
-                            }
-                        }
-
                         OutlinedTextField(
                             value = otpCode,
                             onValueChange = { raw ->

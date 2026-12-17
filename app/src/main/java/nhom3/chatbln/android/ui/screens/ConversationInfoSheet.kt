@@ -77,7 +77,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -126,7 +125,6 @@ fun ConversationInfoSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val uriHandler = LocalUriHandler.current
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
 
@@ -163,7 +161,7 @@ fun ConversationInfoSheet(
         }
         val dialogBody = when {
             !conversation.isGroup ->
-                "Xóa cuộc trò chuyện và toàn bộ tin nhắn với \"$title\"?"
+                "Chỉ xóa ở phía bạn. Xóa lịch sử với \"$title\"?"
             isGroupAdmin ->
                 "Giải tán nhóm \"$title\"? Nhóm và toàn bộ lịch sử tin nhắn sẽ bị xóa vĩnh viễn đối với tất cả thành viên."
             else ->
@@ -718,7 +716,7 @@ fun ConversationInfoSheet(
                                         .fillMaxWidth()
                                         .heightIn(min = 56.dp)
                                         .clickable(enabled = !url.isNullOrBlank()) {
-                                            url?.let { runCatching { uriHandler.openUri(it) } }
+                                            url?.let { downloadAttachment(context, it) }
                                         }
                                         .padding(vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically

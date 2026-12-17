@@ -14,12 +14,12 @@ class DynamicBaseUrlInterceptor(
         val originalUrl = originalRequest.url
 
         // Only rewrite requests targeting the configured placeholder origin (10.0.2.2:8088)
-        if (originalUrl.host != "10.0.2.2" || originalUrl.port != 8088) {
+        if (originalUrl.host != "10.0.2.2" || originalUrl.port != 8088 || !originalUrl.encodedPath.startsWith("/api/")) {
             return chain.proceed(originalRequest)
         }
 
         val targetBase = sessionPreferences.currentBaseUrl.toHttpUrlOrNull()
-            ?: return chain.proceed(originalRequest)
+            ?: throw java.io.IOException("Địa chỉ máy chủ không hợp lệ.")
 
         val baseSegments = targetBase.encodedPathSegments.filter { it.isNotEmpty() }
         val requestSegments = originalUrl.encodedPathSegments.filter { it.isNotEmpty() }

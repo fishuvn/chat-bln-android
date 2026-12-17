@@ -19,6 +19,7 @@ import nhom3.chatbln.android.data.model.DeleteMessagesResponse
 import nhom3.chatbln.android.data.model.FriendshipEventDto
 import nhom3.chatbln.android.data.model.MessageDto
 import nhom3.chatbln.android.data.model.PresenceEvent
+import nhom3.chatbln.android.data.model.sessionTopics
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -75,13 +76,11 @@ class StompRealtimeClient(
         val cleanUser = username.trim()
         if (cleanUser.isEmpty()) return
 
+        if (activeUsername != null && activeUsername != cleanUser) disconnect()
         activeUsername = cleanUser
         shouldReconnect = true
 
-        ensureTopicRegistered(TOPIC_PRESENCE)
-        ensureTopicRegistered("/topic/users/$cleanUser")
-        ensureTopicRegistered("/topic/users/$cleanUser/deletions")
-        ensureTopicRegistered("/topic/friendships/$cleanUser")
+        sessionTopics(cleanUser).forEach { ensureTopicRegistered(it) }
 
         if (_isConnected.value || !isConnecting.compareAndSet(false, true)) {
             return
@@ -89,50 +88,6 @@ class StompRealtimeClient(
 
         reconnectJob?.cancel()
         openSocket()
-    }
-
-    fun reconnectWithLatestEndpoint() {
-        val user = activeUsername ?: return
-        closeCurrentSocket(sendDisconnectFrame = true)
-        isConnecting.set(false)
-        _isConnected.value = false
-        connect(user)
-    }
-
-    fun subscribeConversation(conversationId: Long) {
-        if (conversationId <= 0L) return
-        val topic = "/topic/conversations/$conversationId"
-        val subId = ensureTopicRegistered(topic)
-        if (_isConnected.value && activeTopics.add(topic)) {
-            sendSubscribeFrame(subId = subId, destination = topic)
-        }
-    }
-
-    fun syncConversationSubscriptions(conversationIds: Collection<Long>) {
-        val targetTopics = conversationIds
-            .filter { it > 0L }
-            .map { "/topic/conversations/$it" }
-            .toSet()
-
-        // Remove stale conversation topics
-        val existingConvTopics = desiredTopics.keys.filter { it.startsWith("/topic/conversations/") }
-        for (oldTopic in existingConvTopics) {
-            if (oldTopic !in targetTopics) {
-                val subId = desiredTopics.remove(oldTopic)
-                activeTopics.remove(oldTopic)
-                if (_isConnected.value && subId != null) {
-                    sendUnsubscribeFrame(subId)
-                }
-            }
-        }
-
-        // Subscribe to newly added conversation topics
-        for (topic in targetTopics) {
-            val subId = ensureTopicRegistered(topic)
-            if (_isConnected.value && activeTopics.add(topic)) {
-                sendSubscribeFrame(subId = subId, destination = topic)
-            }
-        }
     }
 
     fun disconnect() {
@@ -152,13 +107,13 @@ class StompRealtimeClient(
     }
 
     private fun openSocket() {
+        val wsUrl = sessionPreferences.buildWebSocketUrl()
         val token = sessionPreferences.currentToken
         if (token.isNullOrBlank()) {
             isConnecting.set(false)
             return
         }
 
-        val wsUrl = sessionPreferences.buildWebSocketUrl()
         val request = Request.Builder()
             .url(wsUrl)
             .header("Authorization", "Bearer $token")
@@ -171,20 +126,23 @@ class StompRealtimeClient(
 
         webSocket = okHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                val latestToken = sessionPreferences.currentToken ?: token
+                if (token != sessionPreferences.currentToken || wsUrl != sessionPreferences.buildWebSocketUrl()) {
+                    webSocket.cancel()
+                    return
+                }
                 val connectFrame = encodeFrame(
                     command = "CONNECT",
                     headers = linkedMapOf(
                         "accept-version" to "1.1,1.2",
                         "heart-beat" to "10000,10000",
-                        "Authorization" to "Bearer $latestToken"
+                        "Authorization" to "Bearer $token"
                     )
                 )
                 webSocket.send(connectFrame)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                handleIncomingChunk(text)
+                if (webSocket === this@StompRealtimeClient.webSocket) handleIncomingChunk(text)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -192,11 +150,11 @@ class StompRealtimeClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                handleSocketDisconnected()
+                if (webSocket === this@StompRealtimeClient.webSocket) handleSocketDisconnected()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                handleSocketDisconnected()
+                if (webSocket === this@StompRealtimeClient.webSocket) handleSocketDisconnected()
             }
         })
     }
@@ -261,8 +219,7 @@ class StompRealtimeClient(
                             ?.let { _friendshipEvents.tryEmit(it) }
                     }
 
-                    destination.startsWith("/topic/users/") ||
-                        destination.startsWith("/topic/conversations/") -> {
+                    destination.startsWith("/topic/users/") -> {
                         runCatching { gson.fromJson(payload, MessageDto::class.java) }
                             .getOrNull()
                             ?.let { _incomingMessages.tryEmit(it) }
@@ -293,14 +250,6 @@ class StompRealtimeClient(
                 "destination" to destination,
                 "ack" to "auto"
             )
-        )
-        webSocket?.send(frame)
-    }
-
-    private fun sendUnsubscribeFrame(subId: String) {
-        val frame = encodeFrame(
-            command = "UNSUBSCRIBE",
-            headers = linkedMapOf("id" to subId)
         )
         webSocket?.send(frame)
     }

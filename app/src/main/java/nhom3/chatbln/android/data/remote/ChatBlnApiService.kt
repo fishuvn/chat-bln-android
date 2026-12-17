@@ -162,6 +162,13 @@ interface ChatBlnApiService {
         @Body emptyBody: Map<String, String> = emptyMap()
     ): GroupJoinRequestDto
 
+    @PUT("conversations/{id}/messages/{messageId}/reaction")
+    suspend fun react(@Path("id") room: Long, @Path("messageId") message: Long,
+                      @Body body: Map<String, String>): Map<String, String>
+
+    @PUT("conversations/{id}/read/{messageId}")
+    suspend fun markRead(@Path("id") conversationId: Long, @Path("messageId") messageId: Long): Boolean
+
     @GET("conversations/{id}/messages")
     suspend fun getMessages(
         @Path("id") conversationId: Long,

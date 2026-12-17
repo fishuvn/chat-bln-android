@@ -8,7 +8,13 @@
 
 ## CI/CD Tự động Build 3 File APK (GitHub Actions)
 
-Workflow `.github/workflows/build-apk.yml` tự động chạy trên mọi lệnh `push` / `pull_request` vào `main` và tự động tạo **GitHub Release** khi đẩy tag `v*` (ví dụ `git tag v1.0.0 && git push origin v1.0.0`) hoặc bật tuỳ chọn `create_release` trong mục **Actions -> Run workflow**:
+[Workflow Android](.github/workflows/build-apk.yml) chạy test rồi build ba APK chưa ký khi có pull request hoặc chạy tay mặc định. Push lên `main` tự phát hành sau khi xác minh chữ ký. Để phát hành thủ công, chọn `main` và bật `publish`.
+
+Gradle lấy phiên bản local từ `VERSION`. Chạy `python3 .github/scripts/test_compute_release.py` để kiểm tra quy tắc tăng phiên bản. `explicit_version` phải cao hơn tag mới nhất và ít nhất bằng `VERSION`. Kiểm tra gói tải về bằng `sha256sum -c SHA256SUMS.txt`. Nếu tạo Release thất bại sau khi push tag, dùng đúng artifact cùng lần chạy và tag hiện có để hoàn tất.
+
+Trước khi phát hành, lưu keystore cố định và bản sao dự phòng. Trong GitHub Actions đặt bốn secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` và biến `ANDROID_SIGNER_SHA256` là 64 chữ số hex SHA-256 của chứng chỉ đã chọn, không dấu hai chấm. Lấy dấu vân tay bằng `apksigner verify --print-certs` trên APK chuẩn.
+
+Nếu thiếu cấu hình hoặc chữ ký khác, workflow dừng trước khi xuất bản. Bản 4.0.4 và 4.0.5 dùng hai chứng chỉ khác nhau. Chỉ các máy có chữ ký tương thích mới cập nhật trực tiếp được. Kiểm tra nâng cấp trên thiết bị thử trước khi phát hành.
 
 1. `ChatBLN-arm32-v7a.apk` — Dành cho thiết bị Android **ARM 32-bit (`armeabi-v7a`)**.
 2. `ChatBLN-arm64-v8a.apk` — Dành cho thiết bị Android **ARM 64-bit (`arm64-v8a`)**.
@@ -28,18 +34,19 @@ Workflow `.github/workflows/build-apk.yml` tự động chạy trên mọi lện
 ## 2. Hướng dẫn mở và chạy dự án trong Android Studio
 
 1. Khởi động **Android Studio** -> chọn **Open**.
-2. Trỏ trực tiếp vào thư mục **`android-app`** (thư mục chứa `settings.gradle.kts`, không mở thư mục gốc cả monorepo).
+2. Mở thư mục **`chat-bln-android`** chứa `settings.gradle.kts`.
 3. Đợi Android Studio đồng bộ **Gradle (`8.10.2`)** và tải dependencies tự động.
 4. Chọn thiết bị ảo (**Android Emulator**) hoặc thiết bị thật đã bật **USB Debugging** / **Wireless Debugging**, sau đó nhấn **Run (`Shift + F10`)**.
 
-Nếu chạy bằng dòng lệnh (khi máy đã cài đặt `ANDROID_HOME` / Android SDK):
+Từ thư mục dự án, đặt `JAVA_HOME` trỏ tới JDK 17 hoặc 21 và `ANDROID_HOME` trỏ tới Android SDK. Gradle 8.10.2 không chạy với JDK 25.
 
 ```bash
-cd android-app
-./gradlew assembleDebug
+./gradlew testDebugUnitTest assembleDebug
 ```
 
 ---
+
+Trên Windows dùng `.\gradlew.bat testDebugUnitTest assembleDebug`. Bản debug không kiểm tra cập nhật từ GitHub vì dùng khóa ký riêng.
 
 ## 3. Cấu hình địa chỉ máy chủ: Máy ảo (Emulator) vs Thiết bị thật (LAN)
 
@@ -47,14 +54,13 @@ cd android-app
 
 | Môi trường chạy | Địa chỉ Server URL cần nhập | Giải thích |
 | :--- | :--- | :--- |
-| **Android Emulator** | `http://10.0.2.2:8088` *(Mặc định)* | `10.0.2.2` là địa chỉ loopback đặc biệt của máy ảo Android trỏ về `localhost` của máy tính đang chạy Spring Boot. |
+| **Production (mặc định)** | `https://chat-bln.fishu.io.vn` | Chọn máy chủ cục bộ khi thử nghiệm. |
+| **Android Emulator** | `http://10.0.2.2:8088` | `10.0.2.2` trỏ về `localhost` của máy tính chạy Android Emulator. |
 | **Điện thoại thật qua Wi-Fi (LAN)** | `http://<IP-LAN-máy-tính>:8088` *(ví dụ: `http://192.168.1.10:8088`)* | Điện thoại và máy tính kết nối cùng mạng Wi-Fi. Mở cổng `8088` trên tường lửa máy tính nếu bị chặn. |
 | **USB Debugging + `adb reverse`** | `http://127.0.0.1:8088` | Chạy `adb reverse tcp:8088 tcp:8088` trên máy tính khi cắm cáp USB. |
+| **MuMuPlayer** | `http://127.0.0.1:8088` | Dùng `adb devices` để lấy mã máy ảo, rồi chạy `adb -s <serial> reverse tcp:8088 tcp:8088`. Thay 8088 bằng cổng backend đang chạy. Khi xong, chạy `adb -s <serial> reverse --remove tcp:8088`. |
 
-Khi đổi `Server URL`, cả hai kênh:
-- **REST API**: `<Server URL>/api/...` (qua `DynamicBaseUrlInterceptor`)
-- **Realtime STOMP WebSocket**: `ws://<host>:<port>/ws-native` (qua `StompRealtimeClient`)
-đều tự động chuyển sang máy chủ mới ngay lập tức.
+Khi bạn lưu địa chỉ máy chủ khác, ứng dụng đóng phiên hiện tại. Đăng nhập lại để kết nối API và WebSocket với máy chủ mới. Bản nháp vẫn thuộc về tài khoản và máy chủ ban đầu. Chọn **Đăng xuất** sẽ xóa nháp của tài khoản đang dùng trên thiết bị.
 
 ---
 
@@ -110,7 +116,7 @@ app/src/main/java/nhom3/chatbln/android/
 
 ## 5. Các tính năng nổi bật đồng bộ với phiên bản Web
 
-- **Nhắn tin & hiện diện thời gian thực**: Kết nối STOMP 1.2 tới `/ws-native`, gửi `heart-beat:10000,10000`, tự động kết nối lại khi rớt mạng và lắng nghe `/topic/presence`, `/topic/users/{username}`, `/topic/conversations/{id}`.
+- **Nhắn tin & hiện diện thời gian thực**: Kết nối STOMP 1.2 tới `/ws-native`, gửi `heart-beat:10000,10000`, tự động kết nối lại khi rớt mạng và lắng nghe `/topic/presence`, `/topic/users/{username}`, `/topic/users/{username}/deletions` và `/topic/friendships/{username}`.
 - **Định dạng liên kết thông minh**: Hỗ trợ cả cú pháp Markdown `[Tên hiển thị](https://example.com)` lẫn đường dẫn trần `https://...` ngay trong bong bóng chat bằng `LinkAnnotation.Url`.
 - **Đính kèm đa phương tiện tách biệt**: Menu đính kèm tách rõ **Chọn gửi ảnh** (`PickVisualMedia(ImageOnly)`), **Chọn gửi video** (`PickVisualMedia(VideoOnly)`) và **Đính kèm tệp** (`OpenDocument`).
 - **Quyền riêng tư khi tìm bạn**: Không liệt kê sẵn toàn bộ người dùng hệ thống; chỉ truy vấn `GET /api/users/search?keyword=...` khi người dùng chủ động nhập từ khóa.

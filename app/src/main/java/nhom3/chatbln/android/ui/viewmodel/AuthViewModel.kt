@@ -22,7 +22,6 @@ data class AuthUiState(
     val forgotStep: Int = 1,
     val forgotEmail: String = "",
     val forgotInfoMessage: String? = null,
-    val forgotGeneratedOtp: String? = null,
     val serverBaseUrl: String = SessionPreferences.DEFAULT_PRODUCTION_BASE_URL,
     val darkModePreference: Boolean? = null,
     val dynamicColorEnabled: Boolean = false
@@ -81,7 +80,8 @@ class AuthViewModel(
         }
 
         viewModelScope.launch {
-            container.authInterceptor.unauthorizedEvents.collectLatest {
+            container.authInterceptor.unauthorizedEvents.collectLatest { expired ->
+                if (expired != sessionPreferences.currentToken) return@collectLatest
                 container.stompRealtimeClient.disconnect()
                 sessionPreferences.clearAuthSession()
                 _uiState.update {
@@ -120,7 +120,6 @@ class AuthViewModel(
                     _uiState.update {
                         it.copy(
                             isLoading = false,
-                            isAuthenticated = true,
                             errorMessage = null,
                             loginSuccessNotice = null
                         )
@@ -194,7 +193,6 @@ class AuthViewModel(
                     _uiState.update {
                         it.copy(
                             isLoading = false,
-                            isAuthenticated = true,
                             errorMessage = null
                         )
                     }
@@ -235,22 +233,13 @@ class AuthViewModel(
             }
             repository.requestPasswordResetOtp(cleanEmail).fold(
                 onSuccess = { resp ->
-                    val targetEmail = resp.email?.takeIf { it.isNotBlank() } ?: cleanEmail
-                    val issuedOtp = resp.otp?.takeIf { it.isNotBlank() }
-                    val info = when {
-                        !issuedOtp.isNullOrBlank() ->
-                            "Mã xác thực 6 chữ số cho $targetEmail: $issuedOtp (hiệu lực 5 phút)."
-                        !resp.message.isNullOrBlank() -> resp.message
-                        else -> "Đã gửi mã xác thực 6 chữ số tới $targetEmail."
-                    }
                     _uiState.update {
                         it.copy(
                             isLoading = false,
                             errorMessage = null,
                             forgotStep = 2,
-                            forgotEmail = targetEmail,
-                            forgotInfoMessage = info,
-                            forgotGeneratedOtp = issuedOtp
+                            forgotEmail = cleanEmail,
+                            forgotInfoMessage = resp.message ?: "Kiểm tra email để nhận mã xác thực.",
                         )
                     }
                     onOtpIssued()
@@ -345,7 +334,6 @@ class AuthViewModel(
                             errorMessage = null,
                             forgotStep = 1,
                             forgotInfoMessage = null,
-                            forgotGeneratedOtp = null,
                             loginSuccessNotice = "Đã đặt lại mật khẩu mới thành công. Bạn có thể đăng nhập ngay."
                         )
                     }
@@ -383,7 +371,6 @@ class AuthViewModel(
             it.copy(
                 forgotStep = 1,
                 forgotInfoMessage = null,
-                forgotGeneratedOtp = null,
                 errorMessage = null
             )
         }
@@ -392,7 +379,6 @@ class AuthViewModel(
     fun updateServerUrl(newUrl: String) {
         viewModelScope.launch {
             val saved = sessionPreferences.setServerBaseUrl(newUrl)
-            container.stompRealtimeClient.reconnectWithLatestEndpoint()
             _uiState.update { it.copy(serverBaseUrl = saved, errorMessage = null) }
         }
     }

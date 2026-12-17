@@ -68,6 +68,7 @@ class ChatRepository(
     private val appContext = context.applicationContext
 
     suspend fun login(username: String, password: String): Result<AuthResponse> = safeApiCall {
+        val server = sessionPreferences.currentBaseUrl
         val response = apiService.login(
             LoginRequest(username = username.trim(), password = password)
         )
@@ -76,7 +77,7 @@ class ChatRepository(
             username = response.username,
             fullName = response.fullName?.takeIf { it.isNotBlank() } ?: response.username
         )
-        sessionPreferences.saveAuthSession(token = response.token, user = cachedUser)
+        sessionPreferences.saveAuthSession(token = response.token, user = cachedUser, server = server)
         runCatching {
             val fullProfile = apiService.getMyProfile()
             sessionPreferences.updateCachedUser(fullProfile.toCachedUser())
@@ -85,6 +86,7 @@ class ChatRepository(
     }
 
     suspend fun register(request: RegisterRequest): Result<AuthResponse> = safeApiCall {
+        val server = sessionPreferences.currentBaseUrl
         val response = apiService.register(request)
         val cachedUser = CachedUser(
             id = response.id,
@@ -96,7 +98,7 @@ class ChatRepository(
             dob = request.dob,
             bio = request.bio
         )
-        sessionPreferences.saveAuthSession(token = response.token, user = cachedUser)
+        sessionPreferences.saveAuthSession(token = response.token, user = cachedUser, server = server)
         runCatching {
             val fullProfile = apiService.getMyProfile()
             sessionPreferences.updateCachedUser(fullProfile.toCachedUser())
@@ -287,6 +289,14 @@ class ChatRepository(
         requestId: Long
     ): Result<GroupJoinRequestDto> = safeApiCall {
         apiService.rejectGroupJoinRequest(conversationId = conversationId, requestId = requestId)
+    }
+
+    suspend fun react(room: Long, message: Long, emoji: String) = safeApiCall {
+        apiService.react(room, message, mapOf("emoji" to emoji))
+    }
+
+    suspend fun markRead(conversationId: Long, messageId: Long) = safeApiCall {
+        apiService.markRead(conversationId, messageId)
     }
 
     suspend fun getMessages(

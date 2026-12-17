@@ -53,10 +53,6 @@ data class ForgotPasswordOtpRequest(
 )
 
 data class ForgotPasswordOtpResponse(
-    @SerializedName("email") val email: String? = null,
-    @SerializedName("username") val username: String? = null,
-    @SerializedName("fullName") val fullName: String? = null,
-    @SerializedName("otp") val otp: String? = null,
     @SerializedName("message") val message: String? = null
 )
 
@@ -153,6 +149,7 @@ data class ConversationItemResponse(
     @SerializedName("lastMessageSenderName") val lastMessageSenderName: String? = null,
     @SerializedName("lastMessageSenderUsername") val lastMessageSenderUsername: String? = null,
     @SerializedName("lastMessageTime") val lastMessageTime: String? = null,
+    @SerializedName("unreadCount") val unreadCount: Int = 0,
     @SerializedName("currentUserRole") val currentUserRole: String? = null,
     @SerializedName("memberCount") val memberCount: Int? = null,
     @SerializedName("members") val members: List<GroupMemberDto>? = null,
@@ -208,7 +205,15 @@ data class GroupMemberDto(
         get() = formatGroupRoleLabel(role)
 }
 
+fun sessionTopics(username: String) = listOf(
+    "/topic/presence", "/topic/users/$username", "/topic/users/$username/deletions",
+    "/topic/friendships/$username"
+)
+
 data class FriendshipEventDto(
+    @SerializedName("conversationId") val conversationId: Long? = null,
+    @SerializedName("reactions") val reactions: Map<String, String>? = null,
+    @SerializedName("messageId") val messageId: Long? = null,
     @SerializedName("type") val type: String? = null,
     @SerializedName("actorUserId") val actorUserId: Long? = null,
     @SerializedName("targetUserId") val targetUserId: Long? = null
@@ -272,7 +277,7 @@ data class GroupInvitePreviewResponse(
     @SerializedName("name") val name: String? = null,
     @SerializedName("groupVisibility") val groupVisibility: String = "PUBLIC",
     @SerializedName("inviteCode") val inviteCode: String,
-    @SerializedName("memberCount") val memberCount: Int = 0,
+    @SerializedName("memberCount") val memberCount: Int? = null,
     @SerializedName(value = "alreadyMember", alternate = ["isAlreadyMember"]) val alreadyMember: Boolean = false,
     @SerializedName("joinStatus") val joinStatus: String = "NONE"
 ) {
@@ -318,8 +323,13 @@ data class MessageDto(
     @SerializedName("attachmentType") val attachmentType: String? = null,
     @SerializedName("attachmentName") val attachmentName: String? = null,
     @SerializedName("attachmentSize") val attachmentSize: String? = null,
-    @SerializedName("createdAt") val createdAt: String? = null
-)
+    @SerializedName("createdAt") val createdAt: String? = null,
+    @SerializedName("clientMessageId") val clientMessageId: String? = null,
+    @SerializedName("replyToId") val replyToId: Long? = null,
+    @SerializedName("reactions") val reactions: Map<String, String>? = null
+) {
+    val quote: String get() = "${sender.fullName ?: sender.username} · ${content.take(140)}"
+}
 
 data class MessageHistoryResponse(
     @SerializedName("conversationId") val conversationId: Long,
@@ -327,15 +337,39 @@ data class MessageHistoryResponse(
     @SerializedName("messages") val messages: List<MessageDto> = emptyList(),
     @SerializedName("size") val size: Int = 0,
     @SerializedName("hasMore") val hasMore: Boolean = false,
-    @SerializedName("oldestMessageId") val oldestMessageId: Long? = null
+    @SerializedName("oldestMessageId") val oldestMessageId: Long? = null,
+    @SerializedName("seenThroughId") val seenThroughId: Long? = null
 )
+
+fun MessageHistoryResponse.withRealtime(current: List<MessageDto>, initialIds: Set<Long>): List<MessageDto> =
+    (messages + current.filter { it.id !in initialIds }).distinctBy { it.id }.sortedBy { it.id }
+
+data class Draft(val text: String = "", val replyToId: Long? = null)
+
+data class PendingMessage(val room: Long, val request: SendMessageRequest, @Transient val error: String? = null)
+
+data class ComposerCache(
+    val drafts: Map<Long, Draft> = emptyMap(),
+    val pending: List<PendingMessage> = emptyList()
+) {
+    fun restored(): ComposerCache {
+        require(drafts.all { (room, draft) -> room > 0 && (draft.replyToId ?: 1) > 0 && (draft.text.isNotEmpty() || draft.replyToId != null) })
+        require(pending.all {
+            it.room > 0 && it.request.content.isNotBlank() &&
+                java.util.UUID.fromString(it.request.clientMessageId).toString().equals(it.request.clientMessageId, true)
+        })
+        return copy(pending = pending.map { it.copy(error = "Chưa xác nhận gửi") })
+    }
+}
 
 data class SendMessageRequest(
     @SerializedName("content") val content: String,
     @SerializedName("attachmentUrl") val attachmentUrl: String? = null,
     @SerializedName("attachmentType") val attachmentType: String? = null,
     @SerializedName("attachmentName") val attachmentName: String? = null,
-    @SerializedName("attachmentSize") val attachmentSize: String? = null
+    @SerializedName("attachmentSize") val attachmentSize: String? = null,
+    @SerializedName("replyToId") val replyToId: Long? = null,
+    @SerializedName("clientMessageId") val clientMessageId: String = java.util.UUID.randomUUID().toString()
 )
 
 data class UploadResponse(
